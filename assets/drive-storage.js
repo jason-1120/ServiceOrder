@@ -16,6 +16,7 @@
   /** 回傳／比對用的檔案欄位；size 用於下載前擋下過大的檔案與顯示進度。 */
   const META_FIELDS = 'id,name,mimeType,size,modifiedTime,version,headRevisionId';
   const JSON_MIME = 'application/json';
+  const FOLDER_MIME = 'application/vnd.google-apps.folder';
   /** 超過此位元組數改用 resumable upload（Drive 文件：multipart 適用 5 MB 以下）。 */
   const RESUMABLE_THRESHOLD = 5 * 1024 * 1024;
   /** resumable 每段上傳大小，必須是 256 KiB 的倍數。 */
@@ -332,6 +333,41 @@
     });
   }
 
+  /**
+   * 以 Google Picker 選擇「另存」的目標資料夾；取消回傳 null。
+   * 在 Picker 選取資料夾會把該資料夾授權給本應用程式（drive.file），才能在裡面建立檔案。
+   * startId：上次選的資料夾，Picker 會從那裡開始顯示。
+   */
+  function createGoogleFolderPicker({google, apiKey, appId}) {
+    return (token, startId) => new Promise(resolve => {
+      const picker = google.picker;
+      const myDrive = new picker.DocsView(picker.ViewId.FOLDERS)
+        .setMimeTypes(FOLDER_MIME).setIncludeFolders(true).setSelectFolderEnabled(true);
+      if (startId) myDrive.setParent(String(startId));
+      const shared = new picker.DocsView(picker.ViewId.FOLDERS)
+        .setMimeTypes(FOLDER_MIME).setIncludeFolders(true).setSelectFolderEnabled(true).setOwnedByMe(false);
+      const built = new picker.PickerBuilder()
+        .addView(myDrive)
+        .addView(shared)
+        .setAppId(String(appId))
+        .setDeveloperKey(apiKey)
+        .setOAuthToken(token)
+        .setLocale('zh-TW')
+        .setTitle('選擇要儲存訂單的資料夾')
+        .setCallback(data => {
+          const action = data[picker.Response.ACTION];
+          if (action === picker.Action.PICKED) {
+            const doc = data[picker.Response.DOCUMENTS][0];
+            resolve({id: doc[picker.Document.ID], name: doc[picker.Document.NAME]});
+          } else if (action === picker.Action.CANCEL) {
+            resolve(null);
+          }
+        })
+        .build();
+      built.setVisible(true);
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // 實例
   // ---------------------------------------------------------------------------
@@ -344,12 +380,15 @@
    *   getGoogle()、getGapi()：取得 window.google／window.gapi
    *   tokenProvider：{getToken({force}), revoke(), hasToken()}（可省略，載入後由 GIS 建立）
    *   pickFile(token)：回傳 {id, name} 或 null（可省略，載入後由 Google Picker 建立）
+   *   pickFolder(token, startId)：另存時選資料夾，回傳 {id, name} 或 null（可省略：瀏覽器載入後建立；未提供時存到最上層）
    *   confirm(message)：覆蓋衝突時詢問；onStatus(text)：進度訊息；now()、random()
    */
   function create(deps) {
     const d = Object.assign({now: Date.now, random: Math.random, onStatus: () => {}, confirm: () => false}, deps || {});
     let tokens = d.tokenProvider || null;
     let pickFile = d.pickFile || null;
+    let pickFolder = d.pickFolder || null;
+    let lastFolder = null; // 上次另存選的資料夾（只記在記憶體），下次 Picker 從這裡開始
     let loadPromise = null, loaded = false, current = null, busy = false, phase = null, operation = 0;
 
     const status = () => availability(d.config, d.protocol);
@@ -371,6 +410,7 @@
             const gapi = d.getGapi();
             await new Promise((resolve, reject) => gapi.load('picker', {callback: resolve, onerror: () => reject(new DriveError('load-failed', 'picker'))}));
             pickFile = createGooglePicker({google: d.getGoogle(), apiKey: d.config.apiKey.trim(), appId: String(d.config.appId).trim()});
+            if (!pickFolder) pickFolder = createGoogleFolderPicker({google: d.getGoogle(), apiKey: d.config.apiKey.trim(), appId: String(d.config.appId).trim()});
           }
           if (!tokens) tokens = createGisTokenProvider({google: d.getGoogle(), clientId: d.config.clientId.trim(), now: d.now});
           loaded = true;
@@ -451,7 +491,14 @@
     }
 
     /** multipart（新檔）或 media（覆蓋）上傳；回傳 Drive 檔案資訊。 */
-    async function simpleUpload({id, name, contents}) {
+    /** 新檔的 metadata；有資料夾時放進該資料夾。 */
+    function newFileMetadata(name, parentId) {
+      const metadata = {name, mimeType: JSON_MIME};
+      if (parentId) metadata.parents = [String(parentId)];
+      return metadata;
+    }
+
+    async function simpleUpload({id, name, parentId, contents}) {
       const fields = '&fields=' + encodeURIComponent(META_FIELDS) + '&supportsAllDrives=true';
       if (id) {
         const response = await authed(UPLOAD_API + '/files/' + encodeURIComponent(id) + '?uploadType=media' + fields, {
@@ -461,7 +508,7 @@
       }
       let multipart;
       for (let attempt = 0; !multipart; attempt++) {
-        try { multipart = buildMultipartBody({name, mimeType: JSON_MIME}, contents, makeBoundary(d.random)); }
+        try { multipart = buildMultipartBody(newFileMetadata(name, parentId), contents, makeBoundary(d.random)); }
         catch (error) { if (attempt >= 4) throw error; }
       }
       const response = await authed(UPLOAD_API + '/files?uploadType=multipart' + fields, {
@@ -471,13 +518,13 @@
     }
 
     /** resumable 上傳：先建立 session，再以 Content-Range 分段 PUT 到 session URI，並回報進度。 */
-    async function resumableUpload({id, name, bytes, onStatus}) {
+    async function resumableUpload({id, name, parentId, bytes, onStatus}) {
       const total = bytes.byteLength;
       const fields = '&fields=' + encodeURIComponent(META_FIELDS) + '&supportsAllDrives=true';
       const url = id
         ? UPLOAD_API + '/files/' + encodeURIComponent(id) + '?uploadType=resumable' + fields
         : UPLOAD_API + '/files?uploadType=resumable' + fields;
-      const metadata = id ? {} : {name, mimeType: JSON_MIME};
+      const metadata = id ? {} : newFileMetadata(name, parentId);
       const init = await authed(url, {
         method: id ? 'PATCH' : 'POST',
         headers: {'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': JSON_MIME, 'X-Upload-Content-Length': String(total)},
@@ -506,11 +553,11 @@
       throw new DriveError('upload-incomplete', 'upload incomplete');
     }
 
-    async function upload({id, name, contents, onStatus}) {
+    async function upload({id, name, parentId, contents, onStatus}) {
       const bytes = new TextEncoder().encode(contents);
-      if (uploadStrategy(bytes.byteLength) === 'resumable') return resumableUpload({id, name, bytes, onStatus});
+      if (uploadStrategy(bytes.byteLength) === 'resumable') return resumableUpload({id, name, parentId, bytes, onStatus});
       onStatus('正在上傳到 Google Drive…');
-      return simpleUpload({id, name, contents});
+      return simpleUpload({id, name, parentId, contents});
     }
 
     /**
@@ -601,11 +648,25 @@
       }, {onAuthorized});
     }
 
-    /** 在 Drive 建立新檔案（名稱由呼叫端提供，例如 orderFilename()）；成功後成為 currentFile()。 */
-    function saveAsToDrive({contents, name, onStatus, onAuthorized} = {}) {
+    /**
+     * 在 Drive 建立新檔案（名稱由呼叫端提供，例如 orderFilename()）；成功後成為 currentFile()。
+     * 有資料夾選擇器時先讓使用者選資料夾；關閉選擇器時詢問是否存到「我的雲端硬碟」最上層，拒絕則視為取消（回傳 null）。
+     */
+    function saveAsToDrive({contents, name, onStatus, onAuthorized, confirmRoot} = {}) {
       const report = onStatus || d.onStatus;
+      const askRoot = confirmRoot || d.confirm;
       return run(async () => {
-        const saved = pickMeta(await upload({name: name || '代購紀錄.json', contents, onStatus: report}));
+        let parentId = null;
+        if (pickFolder) {
+          const folder = await pickFolder(await tokens.getToken({force: false}), lastFolder && lastFolder.id);
+          if (folder && folder.id) {
+            parentId = String(folder.id);
+            lastFolder = {id: parentId, name: folder.name == null ? '' : String(folder.name)};
+          } else if (!askRoot('沒有選擇資料夾。要直接存到「我的雲端硬碟」最上層嗎？')) {
+            return null;
+          }
+        }
+        const saved = pickMeta(await upload({name: name || '代購紀錄.json', parentId, contents, onStatus: report}));
         // 2xx 但沒有回傳檔案 id：無法得知新檔在哪裡，不可回傳 null（那代表取消），也不改動 currentFile。
         if (!saved) throw new DriveError('upload-unconfirmed', 'upload response has no file id');
         current = saved;
@@ -657,7 +718,7 @@
     // 純函式與工具
     DriveError, isCancelled, configProblems, availability, byteLength, uploadStrategy, makeBoundary,
     buildMultipartBody, pickMeta, detectConflict, conflictMessage, errorMessage, retryOn401, httpError, readJson,
-    nextOffsetFromRange, createGisTokenProvider, createGooglePicker, create,
+    nextOffsetFromRange, createGisTokenProvider, createGooglePicker, createGoogleFolderPicker, create,
     // 瀏覽器預設實例（第一次使用時才建立，不會在頁面載入時載入任何 Google 程式）
     availabilityStatus: () => instance().availability(),
     ensureLoaded: () => instance().ensureLoaded(),

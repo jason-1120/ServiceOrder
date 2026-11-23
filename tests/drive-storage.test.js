@@ -79,12 +79,12 @@ test('availability：file:// 與未設定時停用，設定完整且為 http(s) 
   assert.equal(D.availability({...CONFIG, appId: 1234567890}, 'http:').available, true);
 });
 
-test('drive-config.js 預設為空設定（未設定 → 停用）', () => {
+test('drive-config.js 為有效設定；空設定視為未設定（停用）', () => {
   const sandbox = {};
   const src = fs.readFileSync(path.join(__dirname, '..', 'assets', 'drive-config.js'), 'utf8');
   new Function('window', 'globalThis', src)(sandbox, sandbox);
-  assert.deepEqual(sandbox.DRIVE_CONFIG, {clientId: '', apiKey: '', appId: ''});
-  assert.equal(D.availability(sandbox.DRIVE_CONFIG, 'https:').reason, 'not-configured');
+  assert.equal(D.availability(sandbox.DRIVE_CONFIG, 'https:').reason, 'ok');
+  assert.equal(D.availability({clientId: '', apiKey: '', appId: ''}, 'https:').reason, 'not-configured');
 });
 
 test('uploadStrategy：5 MB 以下 multipart，超過 resumable', () => {
@@ -277,6 +277,61 @@ test('saveAsToDrive：multipart POST 建立新檔，內容原封不動，之後�
   const boundary = /boundary=(.+)$/.exec(call.headers['Content-Type'])[1];
   assert.equal(call.body, D.buildMultipartBody({name: '團購.json', mimeType: 'application/json'}, contents, boundary).body);
   assert.match(call.url, /fields=id%2Cname/);
+});
+
+test('saveAsToDrive：選擇資料夾後放進該資料夾，下次 Picker 從同一資料夾開始', async () => {
+  const contents = '{"title":"團購"}';
+  const starts = [];
+  const {fetch, calls} = fakeFetch([
+    {method: 'POST', match: url => url.includes('uploadType=multipart'), respond: () => json({id: 'n1', name: 'a.json', version: '1', modifiedTime: 'T'})}
+  ]);
+  const drive = D.create({config: CONFIG, protocol: 'https:', fetch, tokenProvider: fakeTokens(), loadScript: async () => {},
+    pickFile: async () => null,
+    pickFolder: async (token, startId) => { starts.push([token, startId]); return {id: 'folder9', name: '訂單'}; },
+    confirm: () => { throw new Error('confirm should not be called'); }});
+  await drive.ensureLoaded();
+  await drive.saveAsToDrive({contents, name: 'a.json'});
+  await drive.saveAsToDrive({contents, name: 'a.json'});
+  assert.deepEqual(starts, [[TOKEN, null], [TOKEN, 'folder9']]);
+  const boundary = /boundary=(.+)$/.exec(calls[0].headers['Content-Type'])[1];
+  assert.equal(calls[0].body, D.buildMultipartBody({name: 'a.json', mimeType: 'application/json', parents: ['folder9']}, contents, boundary).body);
+});
+
+test('saveAsToDrive：大檔 resumable 上傳時 metadata 也帶資料夾', async () => {
+  const SESSION = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x';
+  const {fetch, calls} = fakeFetch([
+    {method: 'POST', match: url => url.includes('uploadType=resumable&fields='), respond: () => new Response('', {status: 200, headers: {Location: SESSION}})},
+    {method: 'PUT', match: url => url === SESSION, respond: () => json({id: 'b1', name: 'big.json', version: '1'})}
+  ]);
+  const drive = D.create({config: CONFIG, protocol: 'https:', fetch, tokenProvider: fakeTokens(), loadScript: async () => {},
+    pickFile: async () => null, pickFolder: async () => ({id: 'f7', name: 'x'})});
+  await drive.ensureLoaded();
+  await drive.saveAsToDrive({contents: 'q'.repeat(D.RESUMABLE_THRESHOLD + 1), name: 'big.json'});
+  assert.deepEqual(JSON.parse(calls[0].body), {name: 'big.json', mimeType: 'application/json', parents: ['f7']});
+});
+
+test('saveAsToDrive：關閉資料夾選擇器時詢問；同意存到最上層，拒絕則取消且不上傳', async () => {
+  const make = answer => {
+    const asked = [];
+    const {fetch, calls} = fakeFetch([
+      {method: 'POST', match: url => url.includes('uploadType=multipart'), respond: () => json({id: 'r1', name: 'a.json', version: '1'})}
+    ]);
+    const drive = D.create({config: CONFIG, protocol: 'https:', fetch, tokenProvider: fakeTokens(), loadScript: async () => {},
+      pickFile: async () => null, pickFolder: async () => null, confirm: message => { asked.push(message); return answer; }});
+    return {drive, calls, asked};
+  };
+  const yes = make(true);
+  await yes.drive.ensureLoaded();
+  assert.equal((await yes.drive.saveAsToDrive({contents: '{}', name: 'a.json'})).id, 'r1');
+  assert.equal(yes.asked.length, 1);
+  const boundary = /boundary=(.+)$/.exec(yes.calls[0].headers['Content-Type'])[1];
+  assert.equal(yes.calls[0].body, D.buildMultipartBody({name: 'a.json', mimeType: 'application/json'}, '{}', boundary).body, '最上層不帶 parents');
+
+  const no = make(false);
+  await no.drive.ensureLoaded();
+  assert.equal(await no.drive.saveAsToDrive({contents: '{}', name: 'a.json'}), null);
+  assert.equal(no.calls.length, 0);
+  assert.equal(no.drive.currentFile(), null);
 });
 
 test('saveToDrive：沒有衝突時以 uploadType=media PATCH 覆蓋並更新 currentFile', async () => {
